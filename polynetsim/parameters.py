@@ -47,6 +47,7 @@ class ReactionParameters:
     kp_micro: float = 0.0                  # будет переопределено в тесте (1/с)
     kd_micro: float = 0.0                  # будет переопределено в тесте (1/с)
     overlap_tolerance: float = 0.05  # допуск на перекрытие блуждающих частиц (5%)
+    N_max_global: float = 0.0   # <-- добавлено
     # позже добавим другие
 
     
