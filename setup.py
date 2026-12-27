@@ -9,5 +9,7 @@ setup(
         "scipy",
         "numba",
         "matplotlib",
+        "h5py",
+        "pyvista",
     ],
 )

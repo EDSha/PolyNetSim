@@ -40,8 +40,9 @@ def main():
     reactor.monomer_count = n_monomers
 
     # Вызываем несколько реакций роста
+    dt = 0.01  # шаг по согласованию с test_growth.py / test_initiation.py
     for _ in range(5):
-        reactor.react()  # kMC
+        reactor.react(dt)  # kMC
         # После каждой реакции можно обновить сетку и визуализировать
         reactor.update_grid()
         # reactor.plot(step=...)  # опционально

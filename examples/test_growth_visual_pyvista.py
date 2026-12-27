@@ -41,7 +41,17 @@ def plot_pyvista(reactor, step):
             cylinder = pv.Cylinder(center=(p1 + p2)/2, direction=direction, radius=0.05, height=length)
             plotter.add_mesh(cylinder, color='black')
     
-    plotter.add_legend()
+    # Явные метки: add_legend() без них не работает в pyvista 0.49
+    legend_map = {
+        ParticleType.SIM_RADICAL: ('Радикал', 'red'),
+        ParticleType.SIM_VINYL: ('Винильная группа', 'green'),
+        ParticleType.SIM_BACKBONE: ('Остов', 'gray'),
+    }
+    entries = [[label, color] for ptype, (label, color) in legend_map.items()
+               if any(p.ptype == ptype for p in reactor.particles)]
+    if not entries:
+        entries = [['Другие типы', 'blue']]
+    plotter.add_legend(entries)
     plotter.show()
 
 def main():
@@ -83,8 +93,9 @@ def main():
     plot_pyvista(reactor, step=0)
 
     # Цикл реакций
+    dt = 0.01  # шаг по согласованию с test_growth.py / test_initiation.py
     for step in range(1, n_monomers + 1):
-        reactor.react()  # kMC (материализация мономера)
+        reactor.react(dt)  # kMC (материализация мономера)
         reactor.update_grid()
         print(f"После реакции {step}: мономеров осталось {reactor.monomer_count}")
         print("Закройте окно PyVista для следующего шага...")

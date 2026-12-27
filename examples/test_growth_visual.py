@@ -48,8 +48,9 @@ def main():
     input()  # ждём нажатия Enter
 
     # Цикл реакций
+    dt = 0.01  # шаг по согласованию с test_growth.py / test_initiation.py
     for step in range(1, n_monomers + 1):
-        reactor.react()  # kMC (материализация мономера)
+        reactor.react(dt)  # kMC (материализация мономера)
         reactor.update_grid()
         print(f"После реакции {step}: мономеров осталось {reactor.monomer_count}")
         print("Закройте окно или нажмите Enter для следующего шага...")
