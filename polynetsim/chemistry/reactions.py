@@ -137,8 +137,9 @@ def try_initiation(reactor, dt: float) -> int:
                 )
                 to_add.append(new_rad)
 
+    # безопасное удаление с пересчётом индексов связей (находка A2)
     for idx in sorted(to_remove, reverse=True):
-        del reactor.particles[idx]
+        reactor.remove_particle(idx)
 
     for rad in to_add:
         reactor.add_particle(rad)

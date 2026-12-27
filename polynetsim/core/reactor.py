@@ -38,13 +38,97 @@ class Reactor:
         self.step = 0                  # номер шага
         self.bonds = []          # список кортежей (i, j) для ковалентных связей
         self.bond_set = set()  # множество кортежей (i, j) с i < j
+        self.monomer_pool = []      # пул доступных мономеров (частицы SIM_MONOMER)
 
         # Параметры сетки (адресные микрообъёмы)
         self.cell_size = 0.02  # размер ячейки в нм (0.2 Å)
         # Вычисляем размеры сетки на основе конфигурации реактора
         self.grid_shape = tuple(int(np.ceil(s / self.cell_size)) for s in self.config.size)
-        self.grid = np.zeros(self.grid_shape, dtype=np.uint8)  # 0 - свободно, 1 - занято        
-        
+        self.grid = np.zeros(self.grid_shape, dtype=np.uint8)  # 0 - свободно, 1 - занято
+
+    @property
+    def monomer_count(self) -> int:
+        """Число доступных мономеров (размер пула мономеров)."""
+        return len(self.monomer_pool)
+
+    @monomer_count.setter
+    def monomer_count(self, value: int):
+        """
+        Задать число доступных мономеров: создать соответствующее число частиц SIM_MONOMER.
+
+        Позиции берутся из свободных слотов вокруг радикала, которые выдаёт алгоритм
+        упаковки (pack_green_spheres); если слотов не хватает — случайная оболочка
+        вокруг радикала; если радикалов нет — случайные позиции в объёме.
+        Предназначен для однократного вызова на этапе подготовки симуляции.
+        """
+        n = int(value)
+        if n <= 0:
+            return
+
+        rad_idx = next((i for i, p in enumerate(self.particles)
+                        if p.ptype in (ParticleType.SIM_RADICAL, ParticleType.SIM_RADICAL_SLOW)), None)
+
+        slots = []
+        if rad_idx is not None:
+            _, _, positions = self.estimate_available_particles(rad_idx, return_positions=True)
+            slots = list(positions)
+
+        r_mono = self.config.params.reaction.avg_monomer_radius
+        for k in range(n):
+            if k < len(slots):
+                pos = slots[k]
+            elif rad_idx is not None:
+                direction = np.random.normal(size=3)
+                norm = np.linalg.norm(direction)
+                if norm < 1e-8:
+                    direction = np.array([1.0, 0.0, 0.0])
+                    norm = 1.0
+                pos = self.particles[rad_idx].position + direction / norm * np.random.uniform(0.7, 1.0)
+                pos = self.apply_boundary_conditions(pos)
+            else:
+                pos = np.array([np.random.uniform(0.0, s) for s in self.config.size])
+
+            mon = Particle(id=-1, ptype=ParticleType.SIM_MONOMER, position=pos,
+                           velocity=np.zeros(3), mass=1.0, radius=r_mono,
+                           chain_id=-1, is_free=True)
+            self.add_particle(mon)
+            self.monomer_pool.append(mon)
+
+    def add_bond(self, i: int, j: int):
+        """Зарегистрировать ковалентную связь между частицами с индексами i и j."""
+        self.bonds.append((i, j))
+        a, b = (i, j) if i < j else (j, i)
+        self.bond_set.add((a, b))
+        self.particles[i].bonded_to.append(j)
+        self.particles[j].bonded_to.append(i)
+
+    def remove_particle(self, idx: int) -> Particle:
+        """
+        Безопасно удалить частицу с данным индексом.
+
+        В отличие от голого `del particles[idx]`, пересчитывает индексы в bonds,
+        bond_set и bonded_to у всех оставшихся частиц (находка A2: голое удаление
+        сдвигает индексы и ломает структуру связей). Связи с удалённой частицей
+        отбрасываются. Сетка не чистится: ячейки удалённой частицы могут быть
+        общими с другими; при необходимости вызовите update_grid() после удаления.
+        """
+        removed = self.particles[idx]
+        del self.particles[idx]
+
+        new_bonds = []
+        for a, b in self.bonds:
+            if a == idx or b == idx:
+                continue
+            new_bonds.append((a - 1 if a > idx else a,
+                              b - 1 if b > idx else b))
+        self.bonds = new_bonds
+        self.bond_set = {(min(a, b), max(a, b)) for a, b in new_bonds}
+
+        for p in self.particles:
+            p.bonded_to = [t - 1 if t > idx else t for t in p.bonded_to if t != idx]
+
+        return removed
+
     def add_particle(self, particle):
         """Добавить одну частицу в реактор."""
         self.particles.append(particle)
@@ -262,6 +346,75 @@ class Reactor:
         for _ in range(steps):
             self.velocity_verlet_step(dt, gamma=gamma)
 
+    def materialize_monomer(self, rad_idx: int) -> bool:
+        """
+        Материализовать один мономер у выбранного радикала (kMC-канал роста).
+
+        Шаги:
+        1. Взять последний мономер из пула (LIFO).
+        2. Безопасно удалить его из reactor.particles с пересчётом индексов
+           связей (находка A2).
+        3. Создать SIM_BACKBONE в позиции мономера и две SIM_VINYL вокруг него
+           (случайные смещения, по аналогии с инициированием).
+        4. Передача активности, как в try_propagation: связь радикал–винил,
+           радикал становится SIM_INERT, потреблённый винил — SIM_RADICAL.
+        5. Сетка обновляется через add_particle (отметка ячеек новых частиц);
+           ячейки удалённого мономера перекрываются backbone на той же позиции.
+
+        Возвращает True, если реакция прошла, False — если пул мономеров пуст.
+        """
+        if not self.monomer_pool:
+            return False
+
+        mon = self.monomer_pool.pop()
+        mon_idx = next((i for i, p in enumerate(self.particles) if p is mon), None)
+        if mon_idx is None:
+            return False  # мономера уже нет в реакторе (защитная проверка)
+
+        rad = self.particles[rad_idx]
+        chain_id = rad.chain_id
+        pos = mon.position.copy()
+
+        # безопасное удаление исходного мономера с пересчётом индексов
+        if mon_idx < rad_idx:
+            rad_idx -= 1
+        self.remove_particle(mon_idx)
+
+        # триплет: остов + две винильные группы
+        r_mono = self.config.params.reaction.avg_monomer_radius
+        bb = Particle(id=-1, ptype=ParticleType.SIM_BACKBONE, position=pos,
+                      velocity=np.zeros(3), mass=1.0, radius=r_mono,
+                      chain_id=chain_id, is_free=False)
+        v1 = Particle(id=-1, ptype=ParticleType.SIM_VINYL,
+                      position=self.apply_boundary_conditions(pos + np.random.normal(0, 0.2, 3)),
+                      velocity=np.zeros(3), mass=1.0, radius=r_mono,
+                      chain_id=chain_id, is_free=False)
+        v2 = Particle(id=-1, ptype=ParticleType.SIM_VINYL,
+                      position=self.apply_boundary_conditions(pos + np.random.normal(0, 0.2, 3)),
+                      velocity=np.zeros(3), mass=1.0, radius=r_mono,
+                      chain_id=chain_id, is_free=False)
+
+        for p in (bb, v1, v2):
+            self.add_particle(p)
+        i_bb = len(self.particles) - 3
+        i_v1, i_v2 = i_bb + 1, i_bb + 2
+
+        # связь с радикалом получает винил, ближайший к нему
+        d1 = np.linalg.norm(v1.position - rad.position)
+        d2 = np.linalg.norm(v2.position - rad.position)
+        i_v_act, i_v_other = (i_v1, i_v2) if d1 <= d2 else (i_v2, i_v1)
+
+        # связи: радикал–активный винил, остов–обе винильные группы
+        self.add_bond(rad_idx, i_v_act)
+        self.add_bond(i_bb, i_v_act)
+        self.add_bond(i_bb, i_v_other)
+
+        # передача активности (как в try_propagation)
+        rad.ptype = ParticleType.SIM_INERT
+        self.particles[i_v_act].ptype = ParticleType.SIM_RADICAL
+
+        return True
+
     def react(self, dt):
         # Сначала обрабатываем инициирование (по-старому, без kMC)
         n_init = try_initiation(self, dt)
@@ -291,13 +444,13 @@ class Reactor:
                         chosen_idx = rad_idx
                         break
                 if chosen_idx is not None:
-                    # Здесь нужно выполнить реакцию роста для выбранного радикала
-                    # Пока просто заглушка
-                    print(f"Реакция роста для радикала {chosen_idx}")
-                    # TODO: реализовать материализацию мономера
-                    # После реакции обновить глобальные доли и, возможно, N_max_global
-                    # И запустить релаксацию
-                    self.relax(steps=2500, dt=dt*0.1, gamma=0.5)
+                    # реакция роста для выбранного радикала: материализация мономера
+                    grown = self.materialize_monomer(chosen_idx)
+                    if grown:
+                        print(f"Реакция роста для радикала {chosen_idx}: "
+                              f"мономер присоединён, осталось {self.monomer_count}")
+                        # После реакции обновить глобальные доли и, возможно, N_max_global
+                        self.relax(steps=2500, dt=dt*0.1, gamma=0.5)
 
     def plot(self, step=None, show_connections=True, save_path=None):
         """
